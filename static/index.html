@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Source QC</title>
+<style>
+:root{color-scheme:light;--ink:#241418;--muted:#76696c;--line:#eadde0;--paper:#fbf7f7;--card:#fff;--accent:#e50914;--accent-soft:#fff0f1;--pass:#16734f;--warn:#8b5b00;--warn-bg:#fff4d8;--fail:#a2182b;--fail-bg:#ffebed;--shadow:0 16px 42px rgba(72,15,25,.08)}
+*{box-sizing:border-box}body{margin:0;background:var(--paper);color:var(--ink);font:15px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;padding:28px 20px 60px}.shell{max-width:1080px;margin:0 auto}.mast{display:flex;justify-content:space-between;align-items:center;margin-bottom:32px}.brand{display:flex;align-items:center;gap:12px;font-size:13px;font-weight:750;letter-spacing:.04em}.brand-logo{width:112px;max-width:100%;height:auto;display:block}.local{font-size:11px;color:var(--muted);border:1px solid var(--line);background:white;border-radius:999px;padding:6px 11px}.intro{margin-bottom:26px}.eyebrow{font-size:11px;color:var(--accent);text-transform:uppercase;letter-spacing:.15em;font-weight:750}.intro h1{font-size:clamp(30px,5vw,46px);line-height:1.08;letter-spacing:-.045em;margin:8px 0 10px}.intro p{max-width:700px;color:var(--muted);margin:0}.layout{display:grid;grid-template-columns:minmax(280px,.82fr) minmax(360px,1.18fr);gap:18px;align-items:start}.card{background:var(--card);border:1px solid var(--line);border-radius:18px;box-shadow:var(--shadow);padding:24px;min-width:0}.card h2{font-size:17px;margin:0 0 16px;letter-spacing:-.02em}.label{display:block;font-size:12px;font-weight:700;margin:0 0 7px}.select,.text-input{width:100%;height:46px;border:1px solid var(--line);border-radius:10px;padding:0 12px;background:white;font:inherit;color:var(--ink)}.profile-note{background:#f3f7f4;border-radius:10px;padding:12px 13px;margin:13px 0 20px;color:var(--muted);font-size:12px}.mode-tabs{display:flex;background:#eef2ef;padding:4px;border-radius:10px;margin:0 0 14px;gap:4px}.mode-tabs button{flex:1;border:0;border-radius:7px;padding:9px 8px;background:transparent;font:inherit;font-size:12px;font-weight:700;color:var(--muted);cursor:pointer}.mode-tabs button[aria-pressed="true"]{background:#fff;color:var(--ink);box-shadow:0 1px 3px #152b2017}.drop{border:1px dashed #9db4a9;background:#f8fbf9;border-radius:13px;padding:18px;text-align:center}.drop strong{display:block;font-size:14px}.drop span{display:block;font-size:12px;color:var(--muted);margin:4px 0 12px}.file{max-width:100%;font:inherit;font-size:12px}.file-name{font-size:12px;color:var(--muted);overflow-wrap:anywhere;margin-top:9px;min-height:18px}.button{border:0;border-radius:10px;background:var(--accent);color:white;padding:13px 18px;font:inherit;font-size:14px;font-weight:700;cursor:pointer;width:100%;margin-top:16px}.button:disabled{opacity:.45;cursor:not-allowed}.button.secondary{width:auto;margin:0;background:#edf3ef;color:#23483d}.footnote{font-size:11px;color:var(--muted);margin:14px 0 0}.results{min-height:280px}.empty{min-height:230px;display:grid;place-items:center;text-align:center;color:var(--muted);padding:20px}.empty-mark{width:50px;height:50px;margin:0 auto 10px;border-radius:15px;background:var(--accent-soft);color:var(--accent);display:grid;place-items:center;font-size:21px}.empty p{margin:0;max-width:300px}.result-head{display:flex;justify-content:space-between;align-items:flex-start;gap:12px;border-bottom:1px solid var(--line);padding-bottom:16px;margin-bottom:16px}.result-head h2{margin:0 0 3px;overflow-wrap:anywhere}.sub{font-size:12px;color:var(--muted)}.badge{font-size:11px;font-weight:800;border-radius:999px;padding:6px 10px;letter-spacing:.04em;white-space:nowrap}.badge.PASS{background:#e7f3ed;color:var(--pass)}.badge.WARN,.badge.HOLD,.badge.NOT_CONFIGURED{background:var(--warn-bg);color:var(--warn)}.badge.FAIL{background:var(--fail-bg);color:var(--fail)}.section-title{font-size:11px;text-transform:uppercase;letter-spacing:.12em;color:var(--muted);font-weight:800;margin:20px 0 8px}.check{display:grid;grid-template-columns:98px minmax(0,1fr);gap:10px;padding:11px 0;border-bottom:1px solid #edf0ed}.check:last-child{border-bottom:0}.status{font-size:10px;font-weight:800;letter-spacing:.05em;padding-top:2px}.status.PASS{color:var(--pass)}.status.WARN,.status.HOLD,.status.NOT_CONFIGURED{color:var(--warn)}.status.FAIL{color:var(--fail)}.status.MEASURED{color:#3d6075}.check strong{font-size:13px}.check p{font-size:12px;color:var(--muted);margin:3px 0 0;overflow-wrap:anywhere}.meta-grid{display:grid;grid-template-columns:1fr 1fr;gap:0 16px}.meta-item{padding:8px 0;border-bottom:1px solid #edf0ed;min-width:0}.meta-item span{font-size:11px;color:var(--muted);display:block}.meta-item strong{font-size:12px;overflow-wrap:anywhere}.candidate{border-left:3px solid #d59a2a;padding:9px 11px;margin:8px 0;background:#fffaf0;border-radius:0 8px 8px 0;font-size:12px}.stream-card{border:1px solid #edf0ed;border-radius:11px;padding:13px;margin:9px 0}.stream-card h3{font-size:13px;margin:0 0 8px}.notice{margin-top:16px;border-radius:9px;background:#f3f6f4;padding:11px;color:var(--muted);font-size:11px}.error{margin-top:14px;padding:11px 12px;border-radius:9px;background:var(--fail-bg);color:var(--fail);font-size:13px}.progress{font-size:12px;color:var(--accent);margin-top:12px;min-height:18px}.actions{display:flex;justify-content:flex-end;margin-top:14px}.hidden{display:none!important}.caption{font-size:11px;color:var(--muted);margin:7px 0 0}@media(max-width:760px){body{padding:18px 16px 40px}.layout{grid-template-columns:1fr}.card{padding:19px}.mast{margin-bottom:24px}.local{font-size:10px}}
+</style>
+</head>
+<body>
+<div class="shell">
+<header class="mast"><div class="brand"><img class="brand-logo" src="/static/hoichoi_logo.png" alt="hoichoi"><span>MEDIA OPERATIONS</span></div><div class="local">LOCAL PROCESSING</div></header>
+<section class="intro"><div class="eyebrow">Before encoding</div><h1>Audio &amp; video QC</h1><p>Inspect source technical metadata and screen for candidate defects. Files remain on your machine or mounted NAS. QC never modifies source.</p></section>
+<main class="layout">
+<section class="card" aria-labelledby="run-title"><h2 id="run-title">Set up QC</h2>
+<label class="label" for="profile">Video version</label><select class="select" id="profile"><option value="netflix">Netflix</option><option value="jio-tv-plus">Jio TV+</option><option value="hoichoi">Hoichoi</option><option value="amazon-youtube">Amazon Prime Video + YouTube (shared version)</option></select>
+<div class="profile-note" id="profile-note"></div>
+<div class="mode-tabs" role="group" aria-label="Input method"><button type="button" id="upload-mode" aria-pressed="true">Choose file</button><button type="button" id="nas-mode" aria-pressed="false">Mounted NAS path</button></div>
+<div id="upload-panel" class="drop"><strong>Select source video</strong><span>Browser selection uploads to a temporary local file. Use NAS path mode for very large ProRes.</span><input class="file" type="file" id="video" accept="video/*,.mxf,.mov,.mp4,.mkv"><div class="file-name" id="file-name">No file selected</div></div>
+<div id="nas-panel" class="hidden"><label class="label" for="nas-path">Absolute mounted path</label><input class="text-input" type="text" id="nas-path" placeholder="/Volumes/share/folder/source.mov" autocomplete="off" spellcheck="false"><p class="caption">NAS must be mounted on this Mac. Scans original in place; no upload or duplicate copy. Path must resolve under /Volumes.</p></div>
+<button class="button" id="run" disabled>Run QC</button><div class="progress" id="progress" role="status" aria-live="polite"></div>
+<p class="footnote">Measurements are not partner conformance without approved thresholds. Automated defect flags are candidates for review. PSNR and auto-fix are excluded.</p>
+</section>
+<section class="card results" id="results" aria-live="polite"><div class="empty"><div><div class="empty-mark" aria-hidden="true">▶</div><p>Select a video version and source file or mounted path.</p></div></div></section>
+</main>
+</div>
+<script>
+const profileSelect=document.querySelector('#profile');
+const fileInput=document.querySelector('#video');
+const fileName=document.querySelector('#file-name');
+const nasPath=document.querySelector('#nas-path');
+const uploadPanel=document.querySelector('#upload-panel');
+const nasPanel=document.querySelector('#nas-panel');
+const uploadMode=document.querySelector('#upload-mode');
+const nasMode=document.querySelector('#nas-mode');
+const runButton=document.querySelector('#run');
+const progress=document.querySelector('#progress');
+const results=document.querySelector('#results');
+let inputMode='upload';
+let report=null;
+const profileNotes={
+ netflix:'Netflix · ProRes in MOV expected. UHD preferred; HD fallback warns and continues. Clear video, no watermark.',
+ 'jio-tv-plus':'Jio TV+ · HD source. hoichoi watermark required; detection stays NOT CONFIGURED until approved logo reference is added.',
+ hoichoi:'Hoichoi · HD source. Clear video; no watermark.',
+ 'amazon-youtube':'Amazon Prime Video + YouTube · Shared HD version. Clear video; no watermark.'
+};
+function updateProfile(){document.querySelector('#profile-note').textContent=profileNotes[profileSelect.value];}
+function updateRun(){runButton.disabled=inputMode==='upload'?!fileInput.files[0]:!nasPath.value.trim();}
+profileSelect.addEventListener('change',updateProfile);
+function setMode(mode){inputMode=mode;uploadMode.setAttribute('aria-pressed',String(mode==='upload'));nasMode.setAttribute('aria-pressed',String(mode==='path'));uploadPanel.classList.toggle('hidden',mode!=='upload');nasPanel.classList.toggle('hidden',mode!=='path');updateRun();}
+uploadMode.addEventListener('click',()=>setMode('upload'));
+nasMode.addEventListener('click',()=>setMode('path'));
+fileInput.addEventListener('change',()=>{const file=fileInput.files[0];fileName.textContent=file?`${file.name} · ${(file.size/1024/1024).toFixed(1)} MB`:'No file selected';updateRun();});
+nasPath.addEventListener('input',updateRun);
+function node(tag,cls,text){const out=document.createElement(tag);if(cls)out.className=cls;if(text!==undefined)out.textContent=text;return out;}
+function statusKey(status){const allowed=['PASS','WARN','FAIL','HOLD','NOT_CONFIGURED','MEASURED'];return allowed.includes(String(status||'').toUpperCase())?String(status).toUpperCase():'MEASURED';}
+function rowFor(item){const row=node('div','check');const detail=node('div');const status=statusKey(item.status||item.state);detail.append(node('strong','',item.name||item.type||item.check||'Check'),node('p','',[item.observed,item.requirement].filter(Boolean).join(' · ')||item.value||'No result details.'));if(item.note||item.reason)detail.append(node('p','',item.note||item.reason));row.append(node('span',`status ${status}`,status.replace('_',' ')),detail);return row;}
+function appendSection(title,items){if(!items||!items.length)return;results.append(node('div','section-title',title));for(const item of items)results.append(rowFor(item));}
+function keyValues(title,obj){if(!obj||typeof obj!=='object'||Array.isArray(obj)||!Object.keys(obj).length)return;results.append(node('div','section-title',title));const grid=node('div','meta-grid');for(const [key,value] of Object.entries(obj)){const item=node('div','meta-item');item.append(node('span','',key.replaceAll('_',' ')),node('strong','',value===null||value===undefined||value===''?'Not reported':typeof value==='object'?JSON.stringify(value):String(value)));grid.append(item);}results.append(grid);}
+function renderStreams(streams){if(!Array.isArray(streams)||!streams.length)return;results.append(node('div','section-title','Audio & video streams'));for(const stream of streams){const card=node('div','stream-card');card.append(node('h3','',`${stream.type||'Stream'} ${stream.index===undefined?'':`#${stream.index+1}`}${stream.codec?` · ${stream.codec}`:''}`));const grid=node('div','meta-grid');for(const [key,value] of Object.entries(stream)){if(['type','index','codec'].includes(key))continue;const cell=node('div','meta-item');cell.append(node('span','',key.replaceAll('_',' ')),node('strong','',value===null||value===undefined||value===''?'Not reported':typeof value==='object'?JSON.stringify(value):String(value)));grid.append(cell);}card.append(grid);results.append(card);}}
+function render(reportData){report=reportData;results.replaceChildren();const status=statusKey(reportData.status);const head=node('div','result-head');const title=node('div');title.append(node('h2','',reportData.filename||reportData.file?.name||'QC report'),node('div','sub',`${reportData.version||reportData.partner||profileSelect.options[profileSelect.selectedIndex].text} · ${reportData.effective_raster||''}`));head.append(title,node('span',`badge ${status}`,status.replace('_',' ')));results.append(head);
+keyValues('File details',reportData.file||reportData.file_metadata);
+keyValues('Container metadata',reportData.container);
+renderStreams(reportData.streams);
+keyValues('Measurements',reportData.measurements);
+keyValues('Video measurements',reportData.video_metadata||reportData.technical_metadata);
+keyValues('Audio measurements',reportData.audio_metadata);
+appendSection('Conformance checks',reportData.conformance_checks||reportData.checks);
+appendSection('Advisory findings',reportData.advisories||reportData.advisory_candidates||reportData.advisory_findings||reportData.findings);
+appendSection('Not configured',reportData.not_configured||reportData.not_configured_checks);
+if(reportData.note)results.append(node('div','notice',reportData.note));
+const actions=node('div','actions');const download=node('button','button secondary','Download JSON report');download.type='button';download.addEventListener('click',downloadReport);actions.append(download);results.append(actions);}
+function downloadReport(){if(!report)return;const blob=new Blob([JSON.stringify(report,null,2)],{type:'application/json'});const url=URL.createObjectURL(blob);const link=document.createElement('a');link.href=url;link.download='video-qc-report.json';link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);}
+function showError(message){results.replaceChildren(node('h2','','QC could not complete'),node('div','error',message));}
+function handleResponse(xhr){runButton.disabled=false;progress.textContent='';let data;try{data=JSON.parse(xhr.responseText);}catch{showError('Server returned an invalid response.');return;}if(xhr.status>=200&&xhr.status<300)render(data);else showError(data.error||'QC request failed.');}
+runButton.addEventListener('click',()=>{runButton.disabled=true;results.replaceChildren(node('div','empty','Inspection running locally. NAS/ProRes scans may take time.'));
+ if(inputMode==='path'){
+  progress.textContent='Opening mounted source…';const xhr=new XMLHttpRequest();xhr.open('POST',`/api/qc?partner=${encodeURIComponent(profileSelect.value)}&mode=path`);xhr.setRequestHeader('Content-Type','application/json');xhr.upload.onload=()=>{progress.textContent='Source opened · running full media scans…'};xhr.onload=()=>handleResponse(xhr);xhr.onerror=()=>{runButton.disabled=false;progress.textContent='';showError('Could not reach local QC server.');};xhr.send(JSON.stringify({path:nasPath.value.trim()}));return;
+ }
+ const file=fileInput.files[0];if(!file){updateRun();return;}progress.textContent='Uploading source…';const query=new URLSearchParams({partner:profileSelect.value,mode:'upload',filename:file.name});const xhr=new XMLHttpRequest();xhr.open('POST',`/api/qc?${query}`);xhr.setRequestHeader('Content-Type','application/octet-stream');xhr.upload.onprogress=event=>{if(event.lengthComputable)progress.textContent=`Uploading ${(event.loaded/event.total*100).toFixed(0)}%`;};xhr.upload.onload=()=>{progress.textContent='Upload complete · analyzing media…';};xhr.onload=()=>handleResponse(xhr);xhr.onerror=()=>{runButton.disabled=false;progress.textContent='';showError('Could not reach local QC server.');};xhr.send(file);
+});
+updateProfile();updateRun();
+</script>
+</body>
+</html>

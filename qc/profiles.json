@@ -1,0 +1,43 @@
+{
+  "netflix": {
+    "label": "Netflix",
+    "minimum_raster": "UHD",
+    "minimum_width": 3840,
+    "minimum_height": 2160,
+    "fallback_raster": "HD",
+    "fallback_width": 1920,
+    "fallback_height": 1080,
+    "required_extension": [".mov"],
+    "expected_video_codecs": ["prores"],
+    "content_rules": {
+      "clean_picture": "Clean picture; no watermark"
+    }
+  },
+  "jio-tv-plus": {
+    "label": "Jio TV+",
+    "minimum_raster": "HD",
+    "minimum_width": 1920,
+    "minimum_height": 1080,
+    "content_rules": {
+      "watermark": "Hoichoi watermark required"
+    }
+  },
+  "hoichoi": {
+    "label": "Hoichoi",
+    "minimum_raster": "HD",
+    "minimum_width": 1920,
+    "minimum_height": 1080,
+    "content_rules": {
+      "clean_picture": "Clean picture; no watermark"
+    }
+  },
+  "amazon-youtube": {
+    "label": "Amazon Prime Video + YouTube (shared version)",
+    "minimum_raster": "HD",
+    "minimum_width": 1920,
+    "minimum_height": 1080,
+    "content_rules": {
+      "clean_picture": "Clean picture; no watermark"
+    }
+  }
+}
