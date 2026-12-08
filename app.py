@@ -6,12 +6,14 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from qc.inspector import QCError, inspect_video
+from qc.srt_checker import SRTError, check_srt
 
 
 ROOT = Path(__file__).resolve().parent
 PROFILES = json.loads((ROOT / "qc" / "profiles.json").read_text(encoding="utf-8"))
 UPLOAD_BLOCK = 1024 * 1024
 PATH_BODY_LIMIT = 16 * 1024
+SRT_BODY_LIMIT = 10 * 1024 * 1024
 
 
 def allowed_roots():
@@ -76,6 +78,9 @@ class Handler(BaseHTTPRequestHandler):
         if not self._same_origin():
             self._json(403, {"error": "Cross-origin requests are not allowed."})
             return
+        if urlsplit(self.path).path == "/api/srt-qc":
+            self._srt_qc(parse_qs(urlsplit(self.path).query))
+            return
         if urlsplit(self.path).path != "/api/qc":
             self._json(404, {"error": "Not found."})
             return
@@ -131,6 +136,35 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             self.log_error("QC request failed")
             self._json(500, {"error": "QC failed unexpectedly. Check server log."})
+
+    def _srt_qc(self, query):
+        try:
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                length = 0
+            if length <= 0:
+                raise SRTError("SRT upload is empty or missing Content-Length.")
+            if length > SRT_BODY_LIMIT:
+                self._json(413, {"error": "SRT file exceeds the 10 MB limit."})
+                return
+            filename = Path(query.get("filename", ["subtitles.srt"])[0]).name[:255] or "subtitles.srt"
+            if Path(filename).suffix.lower() != ".srt":
+                raise SRTError("Select a file with .srt extension.")
+            data = self.rfile.read(length)
+            if len(data) != length:
+                raise SRTError("SRT upload was incomplete.")
+            fps = query.get("fps", [None])[0]
+            report = check_srt(data, filename, fps)
+            report["input_mode"] = "upload"
+            self._json(200, report)
+        except SRTError as exc:
+            self._json(422, {"error": str(exc)})
+        except (BrokenPipeError, ConnectionResetError):
+            return
+        except Exception:
+            self.log_error("SRT QC request failed")
+            self._json(500, {"error": "SRT QC failed unexpectedly. Check server log."})
 
     def _same_origin(self):
         origin = self.headers.get("Origin")
