@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import statistics
 import subprocess
 import tempfile
 
@@ -13,7 +14,7 @@ class QCError(Exception):
     pass
 
 
-def _run(command, timeout=36000, compact_logs=False):
+def _run(command, timeout=36000, compact_logs=False, blockiness_threshold=None, audio_transient=False):
     try:
         if not compact_logs:
             return subprocess.run(command, capture_output=True, text=True, timeout=timeout, check=False)
@@ -26,25 +27,87 @@ def _run(command, timeout=36000, compact_logs=False):
             block_sum = 0.0
             block_min = None
             block_max = None
+            block_aggregate = None
+            block_time = None
+            block_segment = None
+            block_candidates = 0
+            block_candidates_dropped = 0
+            audio_frame_samples = []
             crop_line = None
+
+            def flush_block_segment():
+                nonlocal block_segment, block_candidates, block_candidates_dropped
+                if block_segment is None:
+                    return
+                if block_candidates < 2000:
+                    mean = block_segment["sum"] / block_segment["count"]
+                    retained.append(
+                        f"QC_BLOCK_CANDIDATE:{_timecode(block_segment['start'])}:"
+                        f"{_timecode(block_segment['end'])}:{block_segment['max']}:"
+                        f"{mean}:{block_segment['count']}"
+                    )
+                    block_candidates += 1
+                else:
+                    block_candidates_dropped += 1
+                block_segment = None
+
             for line in log:
-                match = re.search(r"block mean:\s*([\d.]+)", line)
-                if match:
-                    value = float(match.group(1))
+                time_match = re.search(r"pts_time:([\d.]+)", line)
+                if time_match:
+                    block_time = float(time_match.group(1))
+                frame_score = re.search(r"lavfi\.block=([\d.]+)", line)
+                if frame_score:
+                    value = float(frame_score.group(1))
                     block_count += 1
                     block_sum += value
                     block_min = value if block_min is None else min(block_min, value)
                     block_max = value if block_max is None else max(block_max, value)
+                    if blockiness_threshold is not None and block_time is not None and value >= blockiness_threshold:
+                        if block_segment is None:
+                            block_segment = {"start": block_time, "end": block_time, "sum": value, "max": value, "count": 1}
+                        else:
+                            block_segment["end"] = block_time
+                            block_segment["sum"] += value
+                            block_segment["max"] = max(block_segment["max"], value)
+                            block_segment["count"] += 1
+                    else:
+                        flush_block_segment()
+                    continue
+                audio_difference = re.search(r"lavfi\.astats\.Overall\.Max_difference=([\d.]+)", line)
+                if audio_difference and block_time is not None:
+                    audio_frame_samples.append((block_time, float(audio_difference.group(1))))
+                    continue
+                match = re.search(r"block mean:\s*([\d.]+)", line)
+                if match:
+                    block_aggregate = float(match.group(1))
                     continue
                 if "crop=" in line:
                     crop_line = line.strip()
                     continue
                 if re.search(r"black_start:|freeze_(?:start|end):|freeze_duration:|silence_(?:start|end):|silence_duration:|Single frame detection:|Repeated Fields:|DC offset:|RMS level dB:|Peak level dB:|Integrated loudness:|LRA:|True peak:|Sample peak:|^\s*I:\s|^\s*Peak:\s|\b(?:error|invalid|failed)\b", line, re.IGNORECASE):
                     retained.append(line.rstrip())
+            flush_block_segment()
             if crop_line:
                 retained.append(crop_line)
             if block_count:
-                retained.append(f"QC_BLOCK_MEAN_SUMMARY:{block_sum / block_count}:{block_min}:{block_max}:{block_count}")
+                retained.append(f"QC_BLOCK_FRAME_SUMMARY:{block_sum / block_count}:{block_min}:{block_max}:{block_count}")
+            elif block_aggregate is not None:
+                retained.append(f"QC_BLOCK_AGGREGATE:{block_aggregate}")
+            if block_candidates_dropped:
+                retained.append(f"QC_BLOCK_CANDIDATES_TRUNCATED:{block_candidates_dropped}")
+            if audio_transient and audio_frame_samples:
+                audio_summary, audio_transients = _audio_transient_summary(audio_frame_samples)
+                if audio_summary:
+                    retained.append(
+                        f"QC_AUDIO_TRANSIENT_SUMMARY:{audio_summary['median_sample_difference']}:"
+                        f"{audio_summary['median_absolute_deviation']}:{audio_summary['candidate_threshold']}:"
+                        f"{audio_summary['sample_windows']}:{audio_summary['candidate_count']}"
+                    )
+                    for item in audio_transients:
+                        retained.append(
+                            f"QC_AUDIO_TRANSIENT_CANDIDATE:{item['start']}:{item['end']}:"
+                            f"{item['peak_difference']}:{item['sample_windows']}"
+                        )
             return subprocess.CompletedProcess(command, result.returncode, "", "\n".join(retained))
     except FileNotFoundError as exc:
         raise QCError(f"Required media tool not found: {command[0]}") from exc
@@ -82,6 +145,43 @@ def _timecode(seconds):
 def _seconds(timecode):
     hours, minutes, seconds = timecode.split(":")
     return int(hours) * 3600 + int(minutes) * 60 + float(seconds)
+
+
+def _audio_transient_summary(samples):
+    if len(samples) < 10:
+        return None, []
+    values = [value for _, value in samples]
+    median = statistics.median(values)
+    mad = statistics.median(abs(value - median) for value in values)
+    threshold = median + max(8 * mad, abs(median) * 0.1, 0.01)
+    segments = []
+    active = None
+    for timecode, value in samples:
+        if value > threshold:
+            if active is None or timecode - active["end_seconds"] > 0.1:
+                if active:
+                    segments.append(active)
+                active = {"start_seconds": timecode, "end_seconds": timecode,
+                          "peak_difference": value, "sum": value, "count": 1}
+            else:
+                active["end_seconds"] = timecode
+                active["peak_difference"] = max(active["peak_difference"], value)
+                active["sum"] += value
+                active["count"] += 1
+        elif active:
+            segments.append(active)
+            active = None
+    if active:
+        segments.append(active)
+    findings = [{"type": "Audio transient/jerk candidate", "status": "HOLD",
+                 "start": _timecode(item["start_seconds"]), "end": _timecode(item["end_seconds"]),
+                 "peak_difference": item["peak_difference"], "sample_windows": item["count"],
+                 "observed": f"Maximum sample difference {item['peak_difference']:.1f}; relative outlier threshold {threshold:.1f}.",
+                 "note": "Statistical candidate only. Clicks, impacts, and intentional transients can trigger it; listen before release."}
+                for item in segments[:2000]]
+    return {"median_sample_difference": median, "median_absolute_deviation": mad,
+            "candidate_threshold": threshold, "sample_windows": len(samples),
+            "candidate_count": len(segments)}, findings
 
 
 def _candidates(stderr, duration=None, black_candidates=None):
@@ -133,12 +233,27 @@ def _candidates(stderr, duration=None, black_candidates=None):
     return sorted(findings, key=lambda item: item["start"])
 
 
+def _audio_type(stream):
+    channels = stream.get("channels")
+    layout = (stream.get("channel_layout") or "").lower()
+    if channels == 1 or layout == "mono":
+        return "Mono"
+    if layout.startswith("5.1"):
+        return "5.1"
+    if layout.startswith("7.1"):
+        return "7.1"
+    if channels == 2 or layout == "stereo":
+        return "Stereo / 2-channel (dual-mono not assessed)"
+    return f"{channels}-channel (layout unknown)" if channels else "Unknown"
+
+
 def _stream_metadata(stream, index):
     kind = stream.get("codec_type")
     result = {"index": index, "type": kind, "codec": stream.get("codec_name"),
               "codec_long_name": stream.get("codec_long_name"), "profile": stream.get("profile"),
               "bitrate_bps": _number(stream.get("bit_rate")),
               "bitrate_mode": stream.get("bit_rate_mode") or stream.get("tags", {}).get("bit_rate_mode"),
+              "start_time_seconds": _number(stream.get("start_time")),
               "duration_seconds": _number(stream.get("duration")),
               "tags": stream.get("tags", {})}
     if kind == "video":
@@ -176,7 +291,8 @@ def _stream_metadata(stream, index):
                                                  if k.lower() in ("title", "description", "comment", "language", "handler_name")}})
     elif kind == "audio":
         result.update({"sample_rate_hz": _number(stream.get("sample_rate")), "channels": stream.get("channels"),
-                       "channel_layout": stream.get("channel_layout"), "channel_count": stream.get("channels")})
+                       "channel_layout": stream.get("channel_layout"), "channel_count": stream.get("channels"),
+                       "audio_type": _audio_type(stream)})
     return result
 
 
@@ -224,7 +340,13 @@ def inspect_video(path, filename, partner, profiles):
     fmt = metadata.get("format", {})
     duration = _number(primary.get("duration")) or _number(fmt.get("duration"))
     streams_out = [_stream_metadata(s, i) for i, s in enumerate(streams)]
-    checks, advisory, unconfigured = [], [], []
+    audio_stream_indices = [i for i, stream in enumerate(streams) if stream.get("codec_type") == "audio"]
+    audio_available = bool(audio_stream_indices)
+    checks, audio_checks, advisory, unconfigured = [], [], [], []
+    audio_checks.append({"name": "Audio availability", "status": "PASS" if audio_available else "HOLD",
+                         "observed": f"Yes · {len(audio_stream_indices)} audio stream(s)" if audio_available else "No audio stream found.",
+                         "requirement": "Confirm required audio track is present.",
+                         "note": "Timecode/data streams do not count as audio."})
     minimum_w, minimum_h = profile["minimum_width"], profile["minimum_height"]
     if width >= minimum_w and height >= minimum_h:
         raster = profile["minimum_raster"]
@@ -250,10 +372,13 @@ def inspect_video(path, filename, partner, profiles):
         checks.append({"name": "Expected video codec", "status": "PASS" if expected else "FAIL", "observed": codec,
                        "requirement": " / ".join(profile["expected_video_codecs"])})
 
+    blockiness_threshold = profile.get("blockiness_threshold")
+    if blockiness_threshold is not None:
+        blockiness_threshold = float(blockiness_threshold)
     video_scan = _run([FFMPEG, "-hide_banner", "-nostats", "-loglevel", "info", "-xerror", "-i", path,
                        "-map", "0:v:0", "-vf",
-                       "blackdetect=d=1:pix_th=0.10,freezedetect=n=-60dB:d=2,idet,blockdetect,cropdetect=limit=0.094:round=2",
-                       "-an", "-f", "null", "-"], compact_logs=True)
+                       "blackdetect=d=1:pix_th=0.10,freezedetect=n=-60dB:d=2,idet,blockdetect,showinfo,metadata=print:key=lavfi.block,cropdetect=limit=0.094:round=2",
+                       "-an", "-f", "null", "-"], compact_logs=True, blockiness_threshold=blockiness_threshold)
     checks.append({"name": "Full video decode", "status": "PASS" if video_scan.returncode == 0 else "FAIL",
                    "observed": "Video stream decoded without reported errors." if video_scan.returncode == 0 else "Decode errors reported.",
                    "requirement": "Complete video stream must be decodable.",
@@ -276,15 +401,50 @@ def inspect_video(path, filename, partner, profiles):
         else:
             unconfigured.append({"name": "Video interlacing artifacts", "status": "NOT_CONFIGURED",
                                  "observed": "No detector summary", "requirement": "Validated detector output unavailable."})
-        block_match = re.search(r"QC_BLOCK_MEAN_SUMMARY:([\d.]+):([\d.]+):([\d.]+):(\d+)", video_scan.stderr)
-        if block_match:
-            measurements["blockiness_metric"] = {"mean": round(float(block_match.group(1)), 4),
-                                                  "minimum": float(block_match.group(2)),
-                                                  "maximum": float(block_match.group(3)),
-                                                  "samples": int(block_match.group(4))}
+        block_summary = re.search(r"QC_BLOCK_FRAME_SUMMARY:([\d.]+):([\d.]+):([\d.]+):(\d+)", video_scan.stderr)
+        aggregate_block = re.search(r"QC_BLOCK_AGGREGATE:([\d.]+)", video_scan.stderr)
+        if block_summary:
+            measurements["blockiness_metric"] = {"mean": round(float(block_summary.group(1)), 4),
+                                                  "minimum": float(block_summary.group(2)),
+                                                  "maximum": float(block_summary.group(3)),
+                                                  "samples": int(block_summary.group(4)),
+                                                  "threshold": blockiness_threshold}
+            block_hits = re.findall(
+                r"QC_BLOCK_CANDIDATE:(\d{2}:\d{2}:\d{2}\.\d{3}):(\d{2}:\d{2}:\d{2}\.\d{3}):([\d.]+):([\d.]+):(\d+)",
+                video_scan.stderr,
+            )
+            if blockiness_threshold is None:
+                unconfigured.append({"name": "Video blockiness", "status": "NOT_CONFIGURED",
+                                     "observed": f"Metric sampled across {int(block_summary.group(4))} frames; no calibrated threshold.",
+                                     "requirement": "Threshold must be calibrated against known-clean and known-blocky reference clips.",
+                                     "note": "Metric does not alone distinguish visible compression artifacts from natural image detail."})
+            elif block_hits:
+                for start_tc, end_tc, peak, mean, frames in block_hits:
+                    finding = {"type": "Video blockiness candidate", "status": "HOLD",
+                               "start": start_tc, "end": end_tc,
+                               "duration_seconds": round(_seconds(end_tc) - _seconds(start_tc), 3),
+                               "observed": f"Peak score {float(peak):.3f}; mean {float(mean):.3f}; {int(frames)} frame(s).",
+                               "note": "Configured screening threshold crossed; visually review before release."}
+                    advisory.append(finding)
+                checks.append({"name": "Video blockiness", "status": "HOLD",
+                               "observed": f"{len(block_hits)} candidate interval(s).",
+                               "requirement": f"No blockiness score at or above {blockiness_threshold:g}.",
+                               "note": "Review candidate intervals; detector flags require human confirmation."})
+            else:
+                checks.append({"name": "Video blockiness", "status": "PASS",
+                               "observed": "No score crossed calibrated threshold.",
+                               "requirement": f"Blockiness threshold {blockiness_threshold:g}.",
+                               "note": "Screening result is not a substitute for visual review."})
+        elif aggregate_block:
+            measurements["blockiness_metric"] = {"aggregate_mean": float(aggregate_block.group(1)),
+                                                  "threshold": blockiness_threshold,
+                                                  "timecoded_scores_available": False}
+            unconfigured.append({"name": "Video blockiness", "status": "NOT_CONFIGURED",
+                                 "observed": "Aggregate metric only; no frame scores or timecodes.",
+                                 "requirement": "Per-frame blockiness scores and a calibrated threshold are required."})
         else:
             unconfigured.append({"name": "Video blockiness", "status": "NOT_CONFIGURED",
-                                 "observed": "No detector metric", "requirement": "FFmpeg blockiness metric unavailable."})
+                                 "observed": "No detector metric", "requirement": "Blockdetect did not emit a usable metric."})
         crop_matches = re.findall(r"crop=(\d+):(\d+):(-?\d+):(-?\d+)", video_scan.stderr)
         if crop_matches:
             crop_width, crop_height, crop_x, crop_y = map(int, crop_matches[-1])
@@ -302,54 +462,151 @@ def inspect_video(path, filename, partner, profiles):
                          "note": video_scan.stderr.strip()[-1000:] or "FFmpeg scan failed."})
 
     audio_measurements = []
-    audio_stream_indices = [i for i, s in enumerate(streams) if s.get("codec_type") == "audio"]
+    audio_findings = []
+    av_sync = []
+    video_start = streams_out[primary_video_index].get("start_time_seconds")
+    video_rate = streams_out[primary_video_index].get("frame_rate_fps")
     for stream_index in audio_stream_indices:
+        audio_stream = streams[stream_index]
+        audio_meta = streams_out[stream_index]
+        audio_checks.append({"name": f"Audio format · stream {stream_index + 1}", "status": "MEASURED",
+                             "observed": f"{audio_meta.get('audio_type')} · {audio_meta.get('codec') or 'codec not reported'} · {audio_meta.get('bitrate_bps') or 'bitrate not reported'} bps",
+                             "requirement": "Channel count/layout, codec, and stream bitrate.",
+                             "note": "Two channels identify a stereo layout but do not prove distinct Left/Right content." if audio_meta.get("channel_count") == 2 else None})
         audio_scan = _run([FFMPEG, "-hide_banner", "-nostats", "-loglevel", "info", "-xerror", "-i", path,
                            "-map", f"0:{stream_index}", "-af",
-                           "silencedetect=noise=-60dB:d=0.5,astats=metadata=1:reset=0,ebur128=peak=true",
-                           "-vn", "-f", "null", "-"], compact_logs=True)
-        audio_measurements.append({"stream_index": stream_index, **_audio_measurements(audio_scan.stderr)})
+                           "silencedetect=noise=-60dB:d=0.5,astats=metadata=1:reset=1,ametadata=print:key=lavfi.astats.Overall.Max_difference,astats=metadata=1:reset=0,ebur128=peak=true",
+                           "-vn", "-f", "null", "-"], compact_logs=True, audio_transient=True)
+        metric_number = r"([-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?)"
+        transient_summary = re.search(rf"QC_AUDIO_TRANSIENT_SUMMARY:{metric_number}:{metric_number}:{metric_number}:(\d+):(\d+)", audio_scan.stderr)
+        transient_lines = re.findall(rf"QC_AUDIO_TRANSIENT_CANDIDATE:(\d{{2}}:\d{{2}}:\d{{2}}\.\d{{3}}):(\d{{2}}:\d{{2}}:\d{{2}}\.\d{{3}}):{metric_number}:(\d+)", audio_scan.stderr)
+        audio_metrics = _audio_measurements(audio_scan.stderr)
+        if transient_summary:
+            audio_metrics["transient_screen"] = {"median_sample_difference": float(transient_summary.group(1)),
+                                                   "median_absolute_deviation": float(transient_summary.group(2)),
+                                                   "relative_outlier_cutoff": float(transient_summary.group(3)),
+                                                   "sample_windows": int(transient_summary.group(4)),
+                                                   "candidate_count": int(transient_summary.group(5))}
+        audio_measurements.append({"stream_index": stream_index, **audio_metrics})
         measurements.setdefault("audio_scan_completed", True)
         measurements["audio_scan_completed"] = measurements["audio_scan_completed"] and audio_scan.returncode == 0
+        audio_checks.append({"name": f"Audio decode · stream {stream_index + 1}",
+                             "status": "PASS" if audio_scan.returncode == 0 else "FAIL",
+                             "observed": "Decoded without reported errors." if audio_scan.returncode == 0 else "Audio decode errors reported.",
+                             "requirement": "Audio stream must be readable and decodable.",
+                             "note": audio_scan.stderr.strip()[-1000:] if audio_scan.returncode else None})
         if audio_scan.returncode == 0:
-            audio_duration = _number(streams[stream_index].get("duration")) or duration
-            advisory.extend(_candidates(audio_scan.stderr, audio_duration, video_candidates))
+            audio_duration = _number(audio_stream.get("duration"))
+            audio_candidates = _candidates(audio_scan.stderr, audio_duration or duration, video_candidates)
+            for start_tc, end_tc, peak, windows in transient_lines:
+                audio_candidates.append({"type": "Audio transient/jerk candidate", "status": "HOLD",
+                                         "start": start_tc, "end": end_tc,
+                                         "observed": f"Peak sample difference {float(peak):.1f} across {int(windows)} audio window(s).",
+                                         "note": "Relative outlier screen only. Impacts, plosives, and intentional transients can trigger; listen before release."})
+            audio_findings.extend(audio_candidates)
+            silence_candidates = [item for item in audio_candidates
+                                  if item["type"] in ("Audio silence candidate", "Black and silence overlap candidate")]
+            transient_candidates = [item for item in audio_candidates if item["type"] == "Audio transient/jerk candidate"]
+            audio_checks.append({"name": f"Audio continuity · stream {stream_index + 1}",
+                                 "status": "HOLD" if silence_candidates else "PASS",
+                                 "observed": f"{len(silence_candidates)} silence/black-silence candidate(s)." if silence_candidates else "No silence candidate found.",
+                                 "requirement": "Audio gaps require review; intentional silence can trigger candidates.",
+                                 "note": "Review candidate timecodes before release." if silence_candidates else "Generic silence screen; not a complete audio-QC certification."})
+            audio_checks.append({"name": f"Audio transient / jerk screen · stream {stream_index + 1}",
+                                 "status": "HOLD" if transient_candidates else "MEASURED" if transient_summary else "NOT_CONFIGURED",
+                                 "observed": f"{len(transient_candidates)} transient candidate(s)." if transient_candidates else "No statistical outlier found." if transient_summary else "Transient metrics unavailable.",
+                                 "requirement": "Review timecoded, unusually abrupt sample changes.",
+                                 "note": "Relative statistical screen only; normal impacts or plosives can trigger it." if transient_summary else "FFmpeg did not emit per-window transient metrics."})
         else:
             advisory.append({"type": "Audio measurement scan unavailable", "status": "WARN",
                              "stream_index": stream_index,
                              "note": audio_scan.stderr.strip()[-1000:] or "FFmpeg scan failed."})
+        audio_start = audio_meta.get("start_time_seconds")
+        audio_duration = audio_meta.get("duration_seconds")
+        av_sync.append({"audio_stream_index": stream_index,
+                        "video_start_seconds": video_start,
+                        "audio_start_seconds": audio_start,
+                        "start_offset_seconds": round(audio_start - video_start, 6) if audio_start is not None and video_start is not None else None,
+                        "start_offset_frames": round((audio_start - video_start) * video_rate, 3) if audio_start is not None and video_start is not None and video_rate else None,
+                        "video_duration_seconds": duration,
+                        "audio_duration_seconds": audio_duration,
+                        "duration_delta_seconds": round(audio_duration - duration, 3) if audio_duration is not None and duration is not None else None})
+
+    sync_rows = [row for row in av_sync if row["start_offset_seconds"] is not None or row["duration_delta_seconds"] is not None]
+    if sync_rows:
+        sync_description = "; ".join(
+            f"audio stream {row['audio_stream_index'] + 1}: start offset {row['start_offset_seconds']}s, duration delta {row['duration_delta_seconds']}s"
+            for row in sync_rows
+        )
+        audio_checks.append({"name": "A/V timestamp alignment", "status": "MEASURED",
+                             "observed": sync_description,
+                             "requirement": "Stream start and duration offsets measured; no conformance tolerance supplied.",
+                             "note": "This compares container timestamps, not dialogue-to-picture lip sync."})
+    else:
+        audio_checks.append({"name": "A/V timestamp alignment", "status": "NOT_CONFIGURED",
+                             "observed": "Audio/video timing fields unavailable.",
+                             "requirement": "Both audio and video stream timing are required."})
+    unconfigured.append({"name": "Perceptual A/V lip-sync", "status": "NOT_CONFIGURED", "observed": "Not assessed",
+                         "requirement": "Review dialogue synchronization at representative points.",
+                         "note": "Stream timestamps and duration differences do not prove dialogue-to-picture sync."})
 
     rules = profile.get("content_rules", {})
     for key, label in (("watermark", "Watermark requirement"), ("clean_picture", "Clean/no-watermark picture")):
         if key in rules:
-            unconfigured.append({"name": label, "status": "NOT_CONFIGURED", "observed": "Not assessed",
-                                 "requirement": rules[key], "note": "Requires approved logo/reference asset and review method."})
-    for name in ("PSE/photosensitive epilepsy", "Dolby Professional Loudness"):
-        unconfigured.append({"name": name, "status": "NOT_CONFIGURED", "observed": "Not assessed",
-                             "requirement": "Analyzer/approved specification required."})
-    unconfigured.append({"name": "Emergency/test-tone patterns", "status": "NOT_CONFIGURED", "observed": "Not assessed",
-                         "requirement": "Approved detection method and policy required."})
-    unconfigured.append({"name": "Content variance", "status": "NOT_CONFIGURED", "observed": "Not assessed",
-                         "requirement": "Approved metric and interpretation required."})
+            unconfigured.append({"name": label, "status": "NOT_CONFIGURED", "observed": "Not checked",
+                                 "requirement": rules[key],
+                                 "note": "This check looks for the expected Hoichoi logo on, or absence of a logo from, video frames. No approved in-video reference image or matching threshold is set; the UI logo is not used as a detection reference."})
+    unconfigured.extend([
+        {"name": "Photosensitivity screening (PSE)", "status": "NOT_CONFIGURED", "observed": "Not checked",
+         "requirement": "Find rapid flashes and patterns that may pose a risk to photosensitive viewers.",
+         "note": "No approved PSE analyzer and standard-specific settings are configured. Generic FFmpeg filters are not treated as PSE certification."},
+        {"name": "Dolby Professional Loudness", "status": "NOT_CONFIGURED", "observed": "Not checked",
+         "requirement": "Measure loudness and true peak using Dolby’s professional method against the delivery target.",
+         "note": "A licensed Dolby analyzer and title-specific target are not configured. EBU R.128 readings shown elsewhere are not a Dolby compliance result."},
+        {"name": "Emergency alert / test-tone detection", "status": "NOT_CONFIGURED", "observed": "Not checked",
+         "requirement": "Find emergency alert and test-tone signals in the audio.",
+         "note": "No approved tone patterns, territory rules, or detection policy are configured."},
+        {"name": "Content variance", "status": "NOT_CONFIGURED", "observed": "Not measured",
+         "requirement": "Measure how much picture content changes across frames or scenes.",
+         "note": "No validated metric or acceptance threshold is configured, so this value is not calculated."},
+    ])
 
     file_info = {"filename": filename, "extension": ext, "size_bytes": os.path.getsize(path)}
     container = {"name": fmt.get("format_name"), "long_name": fmt.get("format_long_name"),
                  "duration_seconds": duration, "bitrate_bps": _number(fmt.get("bit_rate")),
                  "tags": fmt.get("tags", {})}
+    video_summary = {"codec": primary.get("codec_name"), "bitrate_bps": _number(primary.get("bit_rate")),
+                     "bitrate_mode": primary.get("bit_rate_mode") or primary.get("tags", {}).get("bit_rate_mode"),
+                     "resolution": f"{width} × {height}", "frame_rate_fps": streams_out[primary_video_index].get("frame_rate_fps")}
+    audio_types = [streams_out[i].get("audio_type") for i in audio_stream_indices]
+    audio_summary = {"available": audio_available, "track_count": len(audio_stream_indices),
+                     "audio_type": audio_types[0] if len(audio_types) == 1 else "Multiple track types" if audio_types else "None",
+                     "streams": [{"index": streams_out[i]["index"], "audio_type": streams_out[i].get("audio_type"),
+                                  "codec": streams_out[i].get("codec"), "bitrate_bps": streams_out[i].get("bitrate_bps"),
+                                  "bitrate_mode": streams_out[i].get("bitrate_mode"),
+                                  "sample_rate_hz": streams_out[i].get("sample_rate_hz"),
+                                  "channels": streams_out[i].get("channel_count"),
+                                  "channel_layout": streams_out[i].get("channel_layout")}
+                                 for i in audio_stream_indices]}
     measurements.update({"duration_seconds": duration,
                          "video_frame_rate_fps": streams_out[primary_video_index].get("frame_rate_fps"),
-                         "audio": audio_measurements,
+                         "audio": audio_measurements, "av_sync": av_sync,
                          "active_region": active_region, "active_region_status": active_region_status,
                          "content_variance": None, "content_variance_status": "NOT_CONFIGURED"})
-    failed = any(c["status"] == "FAIL" for c in checks)
-    warned = any(c["status"] == "WARN" for c in checks)
-    status = "FAIL" if failed else "HOLD" if unconfigured else "WARN" if warned else "PASS"
+    all_checks = checks + audio_checks
+    failed = any(c["status"] == "FAIL" for c in all_checks)
+    held = any(c["status"] in ("HOLD", "NOT_CONFIGURED") for c in all_checks)
+    warned = any(c["status"] == "WARN" for c in all_checks) or any(c.get("status") == "HOLD" for c in advisory)
+    status = "FAIL" if failed else "HOLD" if held or unconfigured else "WARN" if warned else "PASS"
     return {"filename": filename, "partner": profile["label"], "profile": partner,
             "effective_raster": raster, "status": status, "file": file_info,
             "container": container, "streams": streams_out,
+            "video_summary": video_summary, "audio_available": audio_available,
+            "audio_summary": audio_summary, "audio_checks": audio_checks,
+            "audio_findings": audio_findings, "av_sync": av_sync,
             "measurements": measurements, "checks": checks,
             "advisory_candidates": advisory, "not_configured_checks": unconfigured,
             "technical_metadata": {"codec": primary.get("codec_name"), "resolution": f"{width} × {height}",
                                    "duration_seconds": duration},
             "picture_candidates": [c for c in advisory if "picture" in c["type"].lower() or "black" in c["type"].lower() or "freeze" in c["type"].lower()],
-            "note": "Automated source screening; advisory candidates and unconfigured checks do not certify partner compliance. Auto-fix is disabled."}
+            "note": "HOLD means one or more requested checks need review or could not be evaluated; it does not mean a defect was found. Automated screening and advisory candidates do not certify partner compliance. Auto-fix is disabled."}

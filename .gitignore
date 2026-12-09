@@ -17,5 +17,6 @@ __pycache__/
 *.srt
 *.jsonl
 *.log
+video-qc-report.json
 qc/assets/*
 !qc/assets/.gitkeep
