@@ -14,6 +14,43 @@ class QCError(Exception):
     pass
 
 
+QC_MONITOR_FEATURES = [
+    ("File name, extension, size", True),
+    ("Video & Audio Format", True),
+    ("Video & Audio duration", True),
+    ("Video & Audio Codec", True),
+    ("Video & Audio bitrate", True),
+    ("Video Framerate", True),
+    ("Video Bit-Depth", True),
+    ("Video & Audio Bitrate Mode", True),
+    ("Video Scan type", True),
+    ("Interlacing mode", True),
+    ("Video Resolutions", True),
+    ("Active region", False),
+    ("Framerate mode", False),
+    ("Video & Audio tracks, streams", True),
+    ("Audio channels", True),
+    ("Descriptive metadata", False),
+    ("Rotation", False),
+    ("Black Video", True),
+    ("Audio Silence", True),
+    ("Black Silence detection for conformance", False),
+    ("Freeze Frame", True),
+    ("Video Interlacing artifacts", False),
+    ("Video Blockiness", True),
+    ("Video PSNR", True),
+    ("Content Variance", False),
+    ("Video HDR Levels", True),
+    ("Photo-Sensitive Epilepsy (PSE) artifacts", False),
+    ("Audio Levels (DC offset, RMS peak, etc.)", True),
+    ("Video Peak Volume and PSNR", False),
+    ("Dolby Professional Loudness", False),
+    ("EBU R.128 for loudness normalization", False),
+    ("Emergency Alert and Test Tone", False),
+    ("Auto Fix", False),
+]
+
+
 def _run(command, timeout=36000, compact_logs=False, blockiness_threshold=None, audio_transient=False):
     try:
         if not compact_logs:
@@ -316,7 +353,75 @@ def _audio_measurements(stderr):
     return values
 
 
-def inspect_video(path, filename, partner, profiles):
+def _reference_psnr(path, reference_path, source_stream, source_duration):
+    if not reference_path:
+        return {"status": "NOT_CONFIGURED", "observed": "No reference master selected.",
+                "note": "PSNR requires a matched reference master; no Hoichoi acceptance threshold is configured."}
+
+    reference_probe = _run([FFPROBE, "-v", "error", "-show_streams", "-show_format", "-of", "json", reference_path])
+    if reference_probe.returncode != 0:
+        return {"status": "NOT_CONFIGURED", "observed": "Reference master could not be probed.",
+                "note": "PSNR was not calculated."}
+    try:
+        reference_data = json.loads(reference_probe.stdout)
+    except json.JSONDecodeError:
+        return {"status": "NOT_CONFIGURED", "observed": "Reference master metadata was invalid.",
+                "note": "PSNR was not calculated."}
+
+    reference_stream = next((stream for stream in reference_data.get("streams", [])
+                             if stream.get("codec_type") == "video"), None)
+    if reference_stream is None:
+        return {"status": "NOT_CONFIGURED", "observed": "Reference master has no video stream.",
+                "note": "PSNR was not calculated."}
+    if (source_stream.get("width"), source_stream.get("height")) != (
+            reference_stream.get("width"), reference_stream.get("height")):
+        return {"status": "NOT_CONFIGURED", "observed": "Source and reference raster differ.",
+                "note": "PSNR comparison requires matching width and height; scaling is not applied."}
+
+    source_rate = _fraction(source_stream.get("avg_frame_rate")) or _fraction(source_stream.get("r_frame_rate"))
+    reference_rate = _fraction(reference_stream.get("avg_frame_rate")) or _fraction(reference_stream.get("r_frame_rate"))
+    if not source_rate or not reference_rate or abs(source_rate - reference_rate) > 0.001:
+        return {"status": "NOT_CONFIGURED", "observed": "Source and reference frame rates do not match or are unavailable.",
+                "note": "PSNR comparison requires matching frame rates; frame-rate conversion is not applied."}
+
+    source_start = _number(source_stream.get("start_time"))
+    reference_start = _number(reference_stream.get("start_time"))
+    source_duration = source_duration or _number(source_stream.get("duration"))
+    reference_duration = _number(reference_stream.get("duration")) or _number(reference_data.get("format", {}).get("duration"))
+    tolerance = 1 / source_rate
+    if source_start is None or reference_start is None or abs(source_start - reference_start) > tolerance:
+        return {"status": "NOT_CONFIGURED", "observed": "Source and reference start times do not align or are unavailable.",
+                "note": "PSNR comparison requires aligned picture start times."}
+    if source_duration is None or reference_duration is None or abs(source_duration - reference_duration) > tolerance:
+        return {"status": "NOT_CONFIGURED", "observed": "Source and reference durations do not match or are unavailable.",
+                "note": "PSNR comparison requires matched duration; trimming or time-warping is not applied."}
+
+    source_frames = source_stream.get("nb_frames")
+    reference_frames = reference_stream.get("nb_frames")
+    if source_frames not in (None, "N/A") and reference_frames not in (None, "N/A") and source_frames != reference_frames:
+        return {"status": "NOT_CONFIGURED", "observed": "Source and reference frame counts differ.",
+                "note": "PSNR comparison requires matched frame counts."}
+
+    comparison = _run([FFMPEG, "-hide_banner", "-loglevel", "info", "-i", path, "-i", reference_path,
+                       "-filter_complex",
+                       "[0:v:0]setpts=PTS-STARTPTS[source];[1:v:0]setpts=PTS-STARTPTS[reference];[source][reference]psnr=shortest=1",
+                       "-an", "-f", "null", "-"])
+    if comparison.returncode != 0:
+        return {"status": "NOT_CONFIGURED", "observed": "FFmpeg could not compare source and reference.",
+                "note": "PSNR was not calculated."}
+    values = re.findall(r"average:([+-]?(?:\d+(?:\.\d*)?|\.\d+|inf))", comparison.stderr, re.IGNORECASE)
+    if not values:
+        return {"status": "NOT_CONFIGURED", "observed": "FFmpeg did not report an average PSNR value.",
+                "note": "PSNR was not calculated."}
+    if values[-1].lower() in ("inf", "+inf"):
+        observed = "Infinite dB (identical compared frames)."
+    else:
+        observed = f"{float(values[-1]):.3f} dB average PSNR."
+    return {"status": "MEASURED", "observed": observed,
+            "note": "Reference-based measurement only; no Hoichoi acceptance threshold is configured."}
+
+
+def inspect_video(path, filename, partner, profiles, reference_path=None):
     profile = profiles.get(partner)
     if profile is None:
         raise QCError("Select a supported partner.")
@@ -343,9 +448,9 @@ def inspect_video(path, filename, partner, profiles):
     audio_stream_indices = [i for i, stream in enumerate(streams) if stream.get("codec_type") == "audio"]
     audio_available = bool(audio_stream_indices)
     checks, audio_checks, advisory, unconfigured = [], [], [], []
-    audio_checks.append({"name": "Audio availability", "status": "PASS" if audio_available else "HOLD",
+    audio_checks.append({"name": "Audio availability", "status": "PASS" if audio_available else "FAIL",
                          "observed": f"Yes · {len(audio_stream_indices)} audio stream(s)" if audio_available else "No audio stream found.",
-                         "requirement": "Confirm required audio track is present.",
+                         "requirement": "At least one audio stream is required.",
                          "note": "Timecode/data streams do not count as audio."})
     minimum_w, minimum_h = profile["minimum_width"], profile["minimum_height"]
     if width >= minimum_w and height >= minimum_h:
@@ -593,13 +698,103 @@ def inspect_video(path, filename, partner, profiles):
                          "audio": audio_measurements, "av_sync": av_sync,
                          "active_region": active_region, "active_region_status": active_region_status,
                          "content_variance": None, "content_variance_status": "NOT_CONFIGURED"})
+    psnr = _reference_psnr(path, reference_path, primary, duration)
+    measurements["psnr"] = psnr
     all_checks = checks + audio_checks
     failed = any(c["status"] == "FAIL" for c in all_checks)
     held = any(c["status"] in ("HOLD", "NOT_CONFIGURED") for c in all_checks)
     warned = any(c["status"] == "WARN" for c in all_checks) or any(c.get("status") == "HOLD" for c in advisory)
     status = "FAIL" if failed else "HOLD" if held or unconfigured else "WARN" if warned else "PASS"
+    failure_reasons = [
+        {"name": check["name"],
+         "description": f"{check.get('observed', 'Failed requirement.')}{' Required: ' + check['requirement'] if check.get('requirement') else ''}"}
+        for check in all_checks if check["status"] == "FAIL"
+    ]
+    def monitor_item(name, value, note=None, item_status=None):
+        required = dict(QC_MONITOR_FEATURES)[name]
+        return {"name": name, "required": required,
+                "status": item_status or ("MEASURED" if value is not None else "NOT_CONFIGURED"),
+                "observed": value if value is not None else "Not measured.", "note": note}
+
+    video_stream = streams_out[primary_video_index]
+    audio_streams = [streams_out[index] for index in audio_stream_indices]
+    raster_check = next(check for check in checks if check["name"] == "Partner source raster")
+    blockiness_check = next((check for check in checks if check["name"] == "Video blockiness"), None)
+    black_candidates = [item for item in advisory if item["type"] == "Black interval candidate"]
+    silence_candidates = [item for item in audio_findings if item["type"] == "Audio silence candidate"]
+    black_silence = [item for item in audio_findings if item["type"] == "Black and silence overlap candidate"]
+    freeze_candidates = [item for item in advisory if item["type"] == "Freeze interval candidate"]
+    interlace_candidates = [item for item in advisory if item["type"] == "Interlaced frame candidate"]
+    audio_levels = [item for item in audio_measurements if any(
+        key in item for key in ("dc_offset", "rms_db", "peak_db"))]
+    ebu_values = [item for item in audio_measurements if any(
+        key.startswith("ebu_r128_") for key in item)]
+    true_peak_values = [item["ebu_r128_true_peak_dbfs"] for item in audio_measurements
+                        if item.get("ebu_r128_true_peak_dbfs") is not None]
+    metadata_text = lambda value: json.dumps(value, ensure_ascii=False, sort_keys=True)
+    qc_monitor = [
+        monitor_item("File name, extension, size", f"{filename} · {ext or '(none)'} · {os.path.getsize(path)} bytes"),
+        monitor_item("Video & Audio Format", f"{fmt.get('format_name') or 'Format not reported'}; {len(video_stream_indices)} video and {len(audio_stream_indices)} audio stream(s)."),
+        monitor_item("Video & Audio duration", f"Container/video: {duration if duration is not None else 'not reported'}s; audio: {metadata_text([s.get('duration_seconds') for s in audio_streams])}."),
+        monitor_item("Video & Audio Codec", metadata_text([{"type": s["type"], "codec": s.get("codec")} for s in streams_out])),
+        monitor_item("Video & Audio bitrate", metadata_text([{"type": s["type"], "bitrate_bps": s.get("bitrate_bps")} for s in streams_out])),
+        monitor_item("Video Framerate", f"{video_stream.get('frame_rate_fps') or 'Not reported'} FPS." if video_stream.get("frame_rate_fps") else None),
+        monitor_item("Video Bit-Depth", f"{video_stream.get('bit_depth')} bit." if video_stream.get("bit_depth") else None),
+        monitor_item("Video & Audio Bitrate Mode", metadata_text([{"type": s["type"], "bitrate_mode": s.get("bitrate_mode")} for s in streams_out]),
+                     "Bitrate mode may not be present in source metadata.",
+                     "MEASURED" if any(s.get("bitrate_mode") for s in streams_out) else "NOT_CONFIGURED"),
+        monitor_item("Video Scan type", video_stream.get("scan_type") or "Scan type not reported.",
+                     item_status="MEASURED" if video_stream.get("scan_type") else "NOT_CONFIGURED"),
+        monitor_item("Interlacing mode", metadata_text(measurements.get("interlace_frame_counts")) if measurements.get("interlace_frame_counts") else video_stream.get("scan_type"),
+                     "Stream field order and FFmpeg idet results; artifact candidates require review.",
+                     "MEASURED" if video_stream.get("scan_type") or measurements.get("interlace_frame_counts") else "NOT_CONFIGURED"),
+        monitor_item("Video Resolutions", raster_check.get("observed"), raster_check.get("requirement"), raster_check["status"]),
+        monitor_item("Active region", metadata_text(active_region) if active_region else None,
+                     "Cropdetect result is a framing candidate, not a conformance decision.",
+                     "MEASURED" if active_region else "NOT_CONFIGURED"),
+        monitor_item("Framerate mode", video_stream.get("frame_rate_mode"), item_status="MEASURED" if video_stream.get("frame_rate_mode") else "NOT_CONFIGURED"),
+        monitor_item("Video & Audio tracks, streams", metadata_text([{"index": s["index"], "type": s["type"], "codec": s.get("codec")} for s in streams_out])),
+        monitor_item("Audio channels", metadata_text([{"audio_type": s.get("audio_type"), "channels": s.get("channel_count"), "layout": s.get("channel_layout")} for s in audio_streams]) if audio_streams else "No audio stream found.",
+                     "At least one audio stream is required.", "MEASURED" if audio_streams else "FAIL"),
+        monitor_item("Descriptive metadata", metadata_text([s.get("descriptive_metadata") for s in streams_out if s.get("descriptive_metadata")]) or "No descriptive tags reported."),
+        monitor_item("Rotation", metadata_text([s.get("rotation_degrees") for s in streams_out if s["type"] == "video"]),
+                     "Rotation is read from stream tags/side data; absent metadata is not interpreted as zero rotation.",
+                     "MEASURED" if video_stream.get("rotation_degrees") is not None else "NOT_CONFIGURED"),
+        monitor_item("Black Video", f"{len(black_candidates)} timecoded candidate(s)." if measurements["black_freeze_scan_completed"] else None,
+                     "FFmpeg blackdetect candidates require visual review."),
+        monitor_item("Audio Silence", f"{len(silence_candidates)} timecoded candidate(s)." if measurements.get("audio_scan_completed") else None,
+                     "FFmpeg silence candidates require listening review; intentional silence may be valid.",
+                     "MEASURED" if measurements.get("audio_scan_completed") else "NOT_CONFIGURED"),
+        monitor_item("Black Silence detection for conformance", f"{len(black_silence)} black/silence overlap candidate(s)." if measurements.get("audio_scan_completed") and measurements["black_freeze_scan_completed"] else None,
+                     "Overlap is an advisory candidate, not a conformance threshold.",
+                     "MEASURED" if measurements.get("audio_scan_completed") and measurements["black_freeze_scan_completed"] else "NOT_CONFIGURED"),
+        monitor_item("Freeze Frame", f"{len(freeze_candidates)} timecoded candidate(s)." if measurements["black_freeze_scan_completed"] else None,
+                     "FFmpeg freezedetect candidates require visual review."),
+        monitor_item("Video Interlacing artifacts", f"{len(interlace_candidates)} interlaced-frame candidate(s)." if measurements.get("interlace_frame_counts") else None,
+                     "idet is a screening signal; no artifact acceptance threshold is configured.",
+                     "WARN" if interlace_candidates else "MEASURED" if measurements.get("interlace_frame_counts") else "NOT_CONFIGURED"),
+        monitor_item("Video Blockiness", metadata_text(measurements.get("blockiness_metric")) if measurements.get("blockiness_metric") else None,
+                     "FFmpeg metric only; no calibrated Hoichoi threshold. Candidate intervals require review.",
+                     blockiness_check["status"] if blockiness_check else "NOT_CONFIGURED"),
+        monitor_item("Video PSNR", psnr.get("observed"), psnr.get("note"), psnr["status"]),
+        monitor_item("Content Variance", "Not measured.", "No validated metric or Hoichoi threshold is configured.", "NOT_CONFIGURED"),
+        monitor_item("Video HDR Levels", f"HDR classification: {video_stream.get('hdr')}; mastering metadata entries: {len(video_stream.get('hdr_metadata') or [])}.",
+                     "HDR metadata is reported; peak-luminance level analysis and acceptance limits are not configured.", "NOT_CONFIGURED"),
+        monitor_item("Photo-Sensitive Epilepsy (PSE) artifacts", "Not analyzed.", "No approved PSE analyzer and standard-specific settings are configured.", "NOT_CONFIGURED"),
+        monitor_item("Audio Levels (DC offset, RMS peak, etc.)", metadata_text(audio_levels) if audio_levels else None,
+                     "Measured values have no Hoichoi acceptance thresholds.", "MEASURED" if audio_levels else "NOT_CONFIGURED"),
+        monitor_item("Video Peak Volume and PSNR", f"Audio true peak: {metadata_text(true_peak_values)} dBTP; PSNR: {psnr.get('observed')}" if true_peak_values or psnr["status"] == "MEASURED" else None,
+                     "Audio true peak is measured by EBU R.128; PSNR requires aligned reference media. Neither has a configured Hoichoi pass/fail threshold.",
+                     "MEASURED" if true_peak_values or psnr["status"] == "MEASURED" else "NOT_CONFIGURED"),
+        monitor_item("Dolby Professional Loudness", "Not analyzed.", "No licensed Dolby analyzer and title-specific target are configured.", "NOT_CONFIGURED"),
+        monitor_item("EBU R.128 for loudness normalization", metadata_text(ebu_values) if ebu_values else None,
+                     "FFmpeg EBU R.128 measurements only; no Hoichoi normalization target is configured.",
+                     "MEASURED" if ebu_values else "NOT_CONFIGURED"),
+        monitor_item("Emergency Alert and Test Tone", "Not analyzed.", "No approved tone patterns, territory rules, or detection policy are configured.", "NOT_CONFIGURED"),
+        monitor_item("Auto Fix", "Disabled; source files are never modified.", "Auto Fix is a tool feature, not a QC check.", "DISABLED"),
+    ]
     return {"filename": filename, "partner": profile["label"], "profile": partner,
-            "effective_raster": raster, "status": status, "file": file_info,
+            "effective_raster": raster, "status": status, "failure_reasons": failure_reasons, "qc_monitor": qc_monitor, "file": file_info,
             "container": container, "streams": streams_out,
             "video_summary": video_summary, "audio_available": audio_available,
             "audio_summary": audio_summary, "audio_checks": audio_checks,

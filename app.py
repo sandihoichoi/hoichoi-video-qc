@@ -1,7 +1,7 @@
 import json
 import os
 import tempfile
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
@@ -106,7 +106,12 @@ class Handler(BaseHTTPRequestHandler):
                 except (UnicodeDecodeError, json.JSONDecodeError) as exc:
                     raise QCError("NAS path request must be valid JSON.") from exc
                 source = validate_source_path(payload.get("path"))
-                report = inspect_video(str(source), source.name, partner, PROFILES)
+                reference_value = payload.get("reference_path")
+                reference = validate_source_path(reference_value) if reference_value else None
+                report = inspect_video(str(source), source.name, partner, PROFILES,
+                                       reference_path=str(reference) if reference else None)
+                if reference:
+                    report["reference_filename"] = reference.name
                 report["input_mode"] = "mounted_path"
                 report["source_path"] = str(source)
                 self._json(200, report)
@@ -114,17 +119,41 @@ class Handler(BaseHTTPRequestHandler):
                 if length <= 0:
                     raise QCError("Video upload is empty or missing Content-Length.")
                 filename = Path(query.get("filename", ["video"])[0]).name[:255] or "video"
+                reference_filename = Path(query.get("reference_filename", [""])[0]).name[:255]
+                try:
+                    reference_size = int(query.get("reference_size", ["0"])[0])
+                except ValueError as exc:
+                    raise QCError("Reference size is invalid.") from exc
+                if reference_size < 0 or reference_size >= length:
+                    raise QCError("Reference upload must leave a non-empty source video.")
+                if reference_size and not reference_filename:
+                    raise QCError("Reference upload filename is missing.")
+                source_size = length - reference_size
                 with tempfile.TemporaryDirectory(prefix="video-qc-") as tmp:
                     video_path = os.path.join(tmp, "upload")
+                    reference_path = os.path.join(tmp, "reference") if reference_size else None
                     remaining = length
+                    source_remaining = source_size
                     with open(video_path, "wb") as output:
-                        while remaining:
-                            block = self.rfile.read(min(UPLOAD_BLOCK, remaining))
-                            if not block:
-                                raise QCError("Upload ended before the complete video arrived.")
-                            output.write(block)
-                            remaining -= len(block)
-                    report = inspect_video(video_path, filename, partner, PROFILES)
+                        reference_output = open(reference_path, "wb") if reference_path else None
+                        try:
+                            while remaining:
+                                block = self.rfile.read(min(UPLOAD_BLOCK, remaining))
+                                if not block:
+                                    raise QCError("Upload ended before the complete video arrived.")
+                                source_part = min(len(block), source_remaining)
+                                output.write(block[:source_part])
+                                source_remaining -= source_part
+                                if source_part < len(block) and reference_output:
+                                    reference_output.write(block[source_part:])
+                                remaining -= len(block)
+                        finally:
+                            if reference_output:
+                                reference_output.close()
+                    report = inspect_video(video_path, filename, partner, PROFILES,
+                                           reference_path=reference_path)
+                if reference_size:
+                    report["reference_filename"] = reference_filename
                 report["input_mode"] = "upload"
                 self._json(200, report)
             else:
@@ -187,7 +216,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
-    server = HTTPServer(("127.0.0.1", 8765), Handler)
+    server = ThreadingHTTPServer(("127.0.0.1", 8765), Handler)
     print("Video QC available at http://127.0.0.1:8765")
     try:
         server.serve_forever()

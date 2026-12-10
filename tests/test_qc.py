@@ -2,15 +2,19 @@ import json
 import os
 import sys
 import tempfile
+import threading
 import unittest
+import urllib.parse
+import urllib.request
+from http.server import HTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from app import validate_source_path
-from qc.inspector import QCError, _audio_transient_summary, _candidates, inspect_video
+from app import Handler, validate_source_path
+from qc.inspector import QCError, QC_MONITOR_FEATURES, _audio_transient_summary, _candidates, _reference_psnr, inspect_video
 
 
 PROFILES = json.loads((ROOT / "qc" / "profiles.json").read_text(encoding="utf-8"))
@@ -73,13 +77,53 @@ class InspectorTests(unittest.TestCase):
         self.assertEqual(result["audio_summary"]["streams"][0]["bitrate_bps"], 192000)
         self.assertIn("audio", result["measurements"])
 
-    def test_no_audio_stream_is_explicit_hold_and_data_track_is_not_audio(self):
+    def test_no_audio_stream_fails_and_reports_reason_even_with_data_track(self):
         result = self.inspect(stream=probe(audio=False, data=True))
         self.assertFalse(result["audio_available"])
         self.assertEqual(result["audio_summary"]["audio_type"], "None")
         self.assertEqual(result["audio_summary"]["track_count"], 0)
-        self.assertEqual(next(c for c in result["audio_checks"] if c["name"] == "Audio availability")["status"], "HOLD")
+        self.assertEqual(result["status"], "FAIL")
+        self.assertEqual(next(c for c in result["audio_checks"] if c["name"] == "Audio availability")["status"], "FAIL")
+        self.assertEqual(result["failure_reasons"], [{
+            "name": "Audio availability",
+            "description": "No audio stream found. Required: At least one audio stream is required."
+        }])
         self.assertEqual(len(result["streams"]), 2)
+
+    def test_qc_monitor_covers_workbook_and_marks_required_features(self):
+        result = self.inspect()
+        monitor = result["qc_monitor"]
+        self.assertEqual(len(monitor), 33)
+        self.assertEqual([item["name"] for item in monitor], [name for name, _ in QC_MONITOR_FEATURES])
+        self.assertEqual(sum(item["required"] for item in monitor), 20)
+        self.assertEqual(next(item for item in monitor if item["name"] == "Video PSNR")["status"], "NOT_CONFIGURED")
+        self.assertEqual(next(item for item in monitor if item["name"] == "Auto Fix")["status"], "DISABLED")
+
+    def test_reference_psnr_is_measurement_only_when_inputs_align(self):
+        reference = {"streams": [{"codec_type": "video", "width": 1920, "height": 1080,
+                                  "avg_frame_rate": "24000/1001", "r_frame_rate": "24000/1001",
+                                  "start_time": "0", "duration": "10", "nb_frames": "240"}],
+                     "format": {"duration": "10"}}
+        source_stream = {"width": 1920, "height": 1080, "avg_frame_rate": "24000/1001",
+                         "r_frame_rate": "24000/1001", "start_time": "0", "duration": "10",
+                         "nb_frames": "240"}
+        with patch("qc.inspector._run", side_effect=[response(json.dumps(reference)),
+                                                       response(stderr="PSNR y:35.0 u:36.0 v:37.0 average:35.123 min:20 max:50")]):
+            result = _reference_psnr(self.temp.name, self.temp.name, source_stream, 10)
+        self.assertEqual(result["status"], "MEASURED")
+        self.assertIn("35.123 dB", result["observed"])
+        self.assertIn("no Hoichoi acceptance threshold", result["note"])
+
+    def test_reference_psnr_stays_unconfigured_when_raster_differs(self):
+        reference = {"streams": [{"codec_type": "video", "width": 1280, "height": 720,
+                                  "avg_frame_rate": "24000/1001", "start_time": "0", "duration": "10"}],
+                     "format": {"duration": "10"}}
+        source_stream = {"width": 1920, "height": 1080, "avg_frame_rate": "24000/1001",
+                         "start_time": "0", "duration": "10"}
+        with patch("qc.inspector._run", return_value=response(json.dumps(reference))):
+            result = _reference_psnr(self.temp.name, self.temp.name, source_stream, 10)
+        self.assertEqual(result["status"], "NOT_CONFIGURED")
+        self.assertIn("raster differ", result["observed"])
 
     def test_audio_channel_types_and_av_timing_are_reported(self):
         mono = self.inspect(stream=probe(channels=1, channel_layout="mono"))
@@ -231,6 +275,69 @@ class InspectorTests(unittest.TestCase):
                     validate_source_path(str(escape))
                 with self.assertRaisesRegex(QCError, "allowed mounted root"):
                     validate_source_path(str(outside_file))
+
+
+class QCEndpointTests(unittest.TestCase):
+    def test_mounted_path_passes_optional_reference_for_psnr(self):
+        server = HTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as root:
+                source = Path(root) / "source.mov"
+                reference = Path(root) / "reference.mov"
+                source.write_bytes(b"source")
+                reference.write_bytes(b"reference")
+                payload = json.dumps({"path": str(source), "reference_path": str(reference)}).encode()
+                request = urllib.request.Request(
+                    f"http://127.0.0.1:{server.server_port}/api/qc?partner=hoichoi&mode=path",
+                    data=payload,
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with patch.dict(os.environ, {"QC_ALLOWED_ROOTS": root}):
+                    with patch("app.inspect_video", return_value={"status": "PASS"}) as inspect:
+                        with urllib.request.urlopen(request, timeout=20) as response:
+                            report = json.load(response)
+                self.assertEqual(report["reference_filename"], "reference.mov")
+                self.assertEqual(report["input_mode"], "mounted_path")
+                self.assertEqual(inspect.call_args.kwargs["reference_path"], str(reference.resolve()))
+        finally:
+            server.shutdown()
+            thread.join()
+            server.server_close()
+
+    def test_upload_splits_optional_reference_for_psnr(self):
+        server = HTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+
+        def inspect_upload(source_path, filename, partner, profiles, reference_path=None):
+            return {"source_bytes": Path(source_path).read_bytes().decode(),
+                    "reference_bytes": Path(reference_path).read_bytes().decode(),
+                    "reference_filename": Path(reference_path).name}
+
+        try:
+            port = server.server_port
+            query = urllib.parse.urlencode({"partner": "hoichoi", "mode": "upload", "filename": "source.mov",
+                                            "reference_filename": "reference.mov", "reference_size": "9"})
+            request = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/qc?{query}",
+                data=b"source-reference",
+                headers={"Content-Type": "application/octet-stream"},
+                method="POST",
+            )
+            with patch("app.inspect_video", side_effect=inspect_upload):
+                with urllib.request.urlopen(request, timeout=20) as response:
+                    report = json.load(response)
+            self.assertEqual(report["source_bytes"], "source-")
+            self.assertEqual(report["reference_bytes"], "reference")
+            self.assertEqual(report["reference_filename"], "reference.mov")
+            self.assertEqual(report["input_mode"], "upload")
+        finally:
+            server.shutdown()
+            thread.join()
+            server.server_close()
 
 
 if __name__ == "__main__":
