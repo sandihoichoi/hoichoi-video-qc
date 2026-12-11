@@ -77,8 +77,13 @@ class SRTCheckerTests(unittest.TestCase):
         self.assertEqual(too_long["checks"][5]["status"], "FAIL")
         trailing_space = check_srt(make_srt([("00:00:00,000", "00:00:01,000", "x" * 42 + " ")]), "space.srt", 24)
         self.assertEqual(trailing_space["checks"][5]["status"], "FAIL")
+        two_lines = check_srt(make_srt([("00:00:00,000", "00:00:01,000", "one\ntwo")]), "two-lines.srt", 24)
+        self.assertEqual(two_lines["checks"][4]["status"], "PASS")
+        self.assertFalse(any(item["type"] == "Line-break heuristic" for item in two_lines["findings"]))
         too_many_lines = check_srt(make_srt([("00:00:00,000", "00:00:01,000", "one\ntwo\nthree")]), "lines.srt", 24)
         self.assertEqual(too_many_lines["checks"][4]["status"], "FAIL")
+        self.assertTrue(any(item["type"] == "Line count" and item["severity"] == "FAIL"
+                            for item in too_many_lines["findings"]))
 
     def test_bad_numbering_and_malformed_timestamp_fail(self):
         data = b"2\n00:00:00,000 --> 00:00:01,000\nCue"

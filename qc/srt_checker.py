@@ -149,10 +149,6 @@ def check_srt(data, filename, fps=None):
                 findings.append({"cue": cue["number"], "start": cue["start"], "end": cue["end"],
                                  "type": "Dotted acronym heuristic", "severity": "WARN",
                                  "message": "Possible acronym contains periods; review spelling."})
-        if len(cue["lines"]) == 2 and all(len(line) <= MAX_CHARACTERS_PER_LINE for line in cue["lines"]):
-            findings.append({"cue": cue["number"], "start": cue["start"], "end": cue["end"],
-                             "type": "Line-break heuristic", "severity": "WARN",
-                             "message": "Two lines used although neither exceeds the 42-character limit; review line treatment."})
         if index:
             previous = cues[index - 1]
             gap = cue["start_seconds"] - previous["end_seconds"]
